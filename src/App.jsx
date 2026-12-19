@@ -3,12 +3,19 @@ import MapView from "./components/Map/MapView";
 import SelectionPanel from "./components/SelectionPanel/SelectionPanel";
 import Viewer3D from "./components/Viewer3D/Viewer3D";
 import { LanguageProvider, useLanguage } from "./contexts/LanguageContext";
+import { decodeShareState } from "./utils/shareState";
 import "./App.css";
 
+// A shared link (?bbox=…) opens straight into the 3D viewer. Read once.
+const sharedState = decodeShareState(window.location.search);
+
 function AppContent() {
-  const [view, setView] = useState("select"); // 'select' | 'view3d'
+  const [view, setView] = useState(sharedState ? "view3d" : "select"); // 'select' | 'view3d'
   const [selection, setSelection] = useState(null);
-  const [aoi, setAoi] = useState(null);
+  const [aoi, setAoi] = useState(sharedState?.bbox ?? null);
+  // Initial viewer settings from a shared link; dropped once the user picks
+  // a new AOI so they don't leak into it.
+  const [initialView, setInitialView] = useState(sharedState);
   const mapRef = useRef(null);
   const { lang, setLang, t } = useLanguage();
 
@@ -20,10 +27,15 @@ function AppContent() {
   const handleConfirm = () => {
     if (!selection) return;
     setAoi(selection);
+    setInitialView(null);
     setView("view3d");
   };
 
   const handleBack = () => {
+    // Leaving a shared view: drop the query so a reload shows the map.
+    if (window.location.search) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
     // The MapView remounts on the way back, so terra-draw state is
     // already reset. We clear the selection so the panel matches.
     setSelection(null);
@@ -84,7 +96,11 @@ function AppContent() {
           </>
         )}
         {view === "view3d" && aoi && (
-          <Viewer3D bbox={aoi} onBack={handleBack} />
+          <Viewer3D
+            bbox={aoi}
+            initialView={initialView}
+            onBack={handleBack}
+          />
         )}
       </main>
     </div>

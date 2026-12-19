@@ -47,8 +47,16 @@ function TreeInstances({ kind, positions }) {
     const mesh = meshRef.current;
     if (!mesh) return;
     const m = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scl = new THREE.Vector3();
+    const up = new THREE.Vector3(0, 1, 0);
     positions.forEach((p, i) => {
-      m.makeTranslation(p.x, p.y, p.z);
+      pos.set(p.x, p.y, p.z);
+      quat.setFromAxisAngle(up, p.rotation ?? 0);
+      const s = p.scale ?? 1;
+      scl.set(s, s, s);
+      m.compose(pos, quat, scl);
       mesh.setMatrixAt(i, m);
     });
     mesh.instanceMatrix.needsUpdate = true;
@@ -69,29 +77,14 @@ function TreeInstances({ kind, positions }) {
   );
 }
 
+// Ground cover is painted into the terrain texture by Viewer3D; this only
+// renders the instanced trees.
 export default function Vegetation({ geometry }) {
-  const groundParts = geometry?.groundParts;
   const treeInstances = geometry?.treeInstances;
-
-  useEffect(
-    () => () => groundParts?.forEach((p) => p.geometry?.dispose()),
-    [groundParts],
-  );
-
   if (!geometry) return null;
 
   return (
     <>
-      {groundParts?.map((part) => (
-        <mesh key={part.kind} geometry={part.geometry}>
-          <meshLambertMaterial
-            color={KIND_COLOR[part.kind]}
-            side={THREE.DoubleSide}
-            transparent
-            opacity={0.6}
-          />
-        </mesh>
-      ))}
       {treeInstances &&
         Object.entries(treeInstances).map(([kind, positions]) => (
           <TreeInstances key={kind} kind={kind} positions={positions} />

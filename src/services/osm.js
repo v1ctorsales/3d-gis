@@ -632,19 +632,70 @@ export async function fetchRoads(bbox) {
   }
 }
 
-// Vegetation ground cover. Ways only — relations are deliberately excluded
-// to keep the query light (forests/parks are rarely mapped as multipolygons
-// at the scales this app targets).
-const VEGETATION_QUERY_TAGS = [
-  'way["natural"="wood"]',
-  'way["landuse"="forest"]',
-  'way["leisure"="park"]',
-  'way["leisure"="nature_reserve"]',
-  'way["natural"="scrub"]',
-  'way["landuse"="meadow"]',
-];
+// Land cover: one Overpass query feeds both the land-use texture (7 classes,
+// ways + multipolygon relations) and the 3D vegetation layer (ways only, as
+// before), so the two layers never disagree and Overpass is hit once.
+const LANDCOVER_KEYS = {
+  landuse:
+    "residential|commercial|retail|industrial|farmland|orchard|vineyard|farmyard|greenhouse_horticulture|plant_nursery|forest|meadow|grass|recreation_ground|reservoir|basin|quarry|landfill|brownfield|construction",
+  natural:
+    "wood|scrub|grassland|heath|water|wetland|bare_rock|sand|scree|beach",
+  leisure: "park|garden|nature_reserve",
+  waterway: "riverbank",
+};
 
-function vegetationKindForTags(tags) {
+const LANDUSE_TAG_CLASSES = {
+  landuse: {
+    residential: "residential",
+    commercial: "industrial",
+    retail: "industrial",
+    industrial: "industrial",
+    farmland: "agriculture",
+    orchard: "agriculture",
+    vineyard: "agriculture",
+    farmyard: "agriculture",
+    greenhouse_horticulture: "agriculture",
+    plant_nursery: "agriculture",
+    forest: "forest",
+    meadow: "grassland",
+    grass: "grassland",
+    recreation_ground: "grassland",
+    reservoir: "water",
+    basin: "water",
+    quarry: "bare",
+    landfill: "bare",
+    brownfield: "bare",
+    construction: "bare",
+  },
+  natural: {
+    wood: "forest",
+    scrub: "grassland",
+    grassland: "grassland",
+    heath: "grassland",
+    water: "water",
+    wetland: "water",
+    bare_rock: "bare",
+    sand: "bare",
+    scree: "bare",
+    beach: "bare",
+  },
+  leisure: { park: "grassland", garden: "grassland" },
+  waterway: { riverbank: "water" },
+};
+
+/** OSM tags → land-use class key (see LANDUSE_CLASSES), or null. */
+export function landuseClassForTags(tags) {
+  if (!tags) return null;
+  // `natural` describes cover more directly than `landuse`, so it wins when
+  // both are present (e.g. landuse=residential + natural=wood).
+  for (const k of ["natural", "waterway", "leisure", "landuse"]) {
+    const cls = LANDUSE_TAG_CLASSES[k][tags[k]];
+    if (cls) return cls;
+  }
+  return null;
+}
+
+export function vegetationKindForTags(tags) {
   if (tags?.natural === "wood" || tags?.landuse === "forest") return "forest";
   if (tags?.leisure === "park" || tags?.leisure === "nature_reserve")
     return "park";
@@ -653,55 +704,98 @@ function vegetationKindForTags(tags) {
   return null;
 }
 
-export async function fetchVegetation(bbox) {
+/**
+ * Parse a land-cover Overpass response into
+ * `{ landuse: [{id, cls, coords, holes}], vegetation: [{id, coords, kind}] }`.
+ */
+export function parseLandcover(osmData) {
+  const elements = osmData.elements || [];
+  const nodes = indexNodes(elements);
+  const ways = indexWays(elements);
+
+  const landuse = [];
+  const vegetation = [];
+
+  for (const el of elements) {
+    if (el.type !== "way" || !el.tags) continue;
+    const cls = landuseClassForTags(el.tags);
+    const kind = vegetationKindForTags(el.tags);
+    if (!cls && !kind) continue;
+    const coords = wayCoords(el, nodes);
+    if (coords.length < 3) continue;
+    if (cls) landuse.push({ id: el.id, cls, coords, holes: [] });
+    if (kind) vegetation.push({ id: el.id, coords, holes: [], kind });
+  }
+
+  // Multipolygon relations feed both layers too: large forests are usually
+  // mapped this way, and leaving them out of `vegetation` left them painted
+  // but treeless.
+  for (const el of elements) {
+    if (el.type !== "relation" || el.tags?.type !== "multipolygon") continue;
+    const cls = landuseClassForTags(el.tags);
+    const kind = vegetationKindForTags(el.tags);
+    if (!cls && !kind) continue;
+    const outerWays = [];
+    const innerWays = [];
+    for (const m of el.members || []) {
+      if (m.type !== "way") continue;
+      const w = ways.get(m.ref);
+      if (!w) continue;
+      if (m.role === "inner") innerWays.push(w);
+      else outerWays.push(w);
+    }
+    const outerRings = stitchWayRings(outerWays, nodes);
+    const innerRings = stitchWayRings(innerWays, nodes);
+    // Even-odd rasterization makes it safe to hand every hole to every outer
+    // ring: a hole outside a given outer ring simply adds no crossings inside it.
+    outerRings.forEach((coords, i) => {
+      const id = `${el.id}-${i}`;
+      if (cls) landuse.push({ id, cls, coords, holes: innerRings });
+      if (kind) vegetation.push({ id, coords, holes: innerRings, kind });
+    });
+  }
+
+  return { landuse, vegetation };
+}
+
+export async function fetchLandcover(bbox) {
   console.group(
-    `[osm/vegetation] fetchVegetation bbox=${bbox.west.toFixed(4)},${bbox.south.toFixed(4)} → ${bbox.east.toFixed(4)},${bbox.north.toFixed(4)}`,
+    `[osm/landcover] fetchLandcover bbox=${bbox.west.toFixed(4)},${bbox.south.toFixed(4)} → ${bbox.east.toFixed(4)},${bbox.north.toFixed(4)}`,
   );
   const overallStart = performance.now();
   try {
     const b = `${bbox.south},${bbox.west},${bbox.north},${bbox.east}`;
+    const clauses = Object.entries(LANDCOVER_KEYS).flatMap(([k, v]) => [
+      `        way["${k}"~"^(${v})$"](${b});`,
+      `        relation["type"="multipolygon"]["${k}"~"^(${v})$"](${b});`,
+    ]);
     const query = `
-      [out:json][timeout:20];
+      [out:json][timeout:25];
       (
-${VEGETATION_QUERY_TAGS.map((tag) => `        ${tag}(${b});`).join("\n")}
+${clauses.join("\n")}
       );
       out body;
       >;
       out skel qt;
     `;
     const data = await overpassFetch(query, {
-      label: "vegetation",
-      timeoutMs: 20000,
+      label: "landcover",
+      timeoutMs: 30000,
     });
-    const elements = data.elements || [];
-    const counts = { node: 0, way: 0, relation: 0 };
-    for (const el of elements) counts[el.type] = (counts[el.type] || 0) + 1;
-    console.log(`[osm/vegetation] response summary:`, {
-      total: elements.length,
-      ...counts,
-    });
+    console.log(`[osm/landcover] response summary:`, summarizeElements(data.elements || []));
 
-    const nodes = indexNodes(elements);
-    const polygons = [];
-    const byKind = {};
-    for (const el of elements) {
-      if (el.type !== "way") continue;
-      const kind = vegetationKindForTags(el.tags);
-      if (!kind) continue;
-      const coords = wayCoords(el, nodes);
-      if (coords.length < 3) continue;
-      polygons.push({ id: el.id, coords, kind });
-      byKind[kind] = (byKind[kind] || 0) + 1;
-    }
+    const result = parseLandcover(data);
+    const byClass = {};
+    for (const p of result.landuse) byClass[p.cls] = (byClass[p.cls] || 0) + 1;
     const totalMs = Math.round(performance.now() - overallStart);
     console.log(
-      `[osm/vegetation] parsed ${polygons.length} polygon(s):`,
-      byKind,
+      `[osm/landcover] parsed ${result.landuse.length} land-use polygon(s), ${result.vegetation.length} vegetation polygon(s):`,
+      byClass,
     );
-    console.log(`[osm/vegetation] ✓ done in ${totalMs}ms`);
-    return polygons;
+    console.log(`[osm/landcover] ✓ done in ${totalMs}ms`);
+    return result;
   } catch (err) {
-    console.error(`[osm/vegetation] ✗ failed:`, err);
+    console.error(`[osm/landcover] ✗ failed:`, err);
     throw err;
   } finally {
     console.groupEnd();

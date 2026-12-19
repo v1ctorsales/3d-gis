@@ -12,7 +12,7 @@ import {
   fetchBuildings,
   fetchWater,
   fetchRoads,
-  fetchVegetation,
+  fetchLandcover,
 } from "../../services/osm";
 import { buildTerrainGeometry } from "./buildTerrainGeometry";
 import {
@@ -35,15 +35,25 @@ import {
   buildWaterwayRibbonGeometry,
 } from "./buildWaterGeometry";
 import { buildRoadsGeometry } from "./buildRoadsGeometry";
-import { buildVegetationGeometry } from "./buildVegetationGeometry";
+import {
+  buildVegetationGeometry,
+  VEGETATION_KINDS,
+  MAX_TREES_TOTAL,
+} from "./buildVegetationGeometry";
+import {
+  LANDUSE_CLASSES,
+  rasterizeLanduse,
+  rasterizePolygons,
+  paintClassGrid,
+  buildLanduseCanvas,
+  landuseAreaStats,
+} from "./landuse";
 import Terrain from "./Terrain";
 import Buildings from "./Buildings";
 import Water from "./Water";
 import Roads from "./Roads";
 import Vegetation from "./Vegetation";
 import Contours from "./Contours";
-import FloodPlane from "./FloodPlane";
-import { floodStats } from "./floodAnalysis";
 import ProfileLine from "./ProfileLine";
 import ProfilePanel from "../ProfilePanel/ProfilePanel";
 import { sampleProfile } from "./profileSampling";
@@ -54,9 +64,13 @@ import {
   makeSceneXZElevationSampler,
 } from "../../utils/geo";
 import SceneExporter from "./SceneExporter";
+import PanelSection from "./PanelSection";
+import InfoPopover from "./InfoPopover";
+import { buildShareUrl } from "../../utils/shareState";
 import { useLanguage } from "../../contexts/LanguageContext";
 
 const OSM_ATTRIBUTION = "© OpenStreetMap contributors";
+const PANEL_HIDDEN_KEY = "gis3d.panelHidden";
 
 function InfoTooltip({ text }) {
   const [pos, setPos] = useState(null);
@@ -96,11 +110,41 @@ function InfoTooltip({ text }) {
   );
 }
 
-export default function Viewer3D({ bbox, onBack }) {
+export default function Viewer3D({ bbox, initialView, onBack }) {
+  // Settings from a shared link (see utils/shareState.js), or {} for defaults.
+  const iv = initialView ?? {};
+  const ivLayers = iv.layers ?? {};
   const { t, lang } = useLanguage();
-  const [panelOpen, setPanelOpen] = useState(false);
-  const [infoOpen, setInfoOpen] = useState(false);
-  const [analysisOpen, setAnalysisOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(false); // mobile bottom sheet
+  // Desktop show/hide, remembered across visits.
+  const [panelHidden, setPanelHidden] = useState(() => {
+    try {
+      return localStorage.getItem(PANEL_HIDDEN_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const togglePanelHidden = () =>
+    setPanelHidden((hidden) => {
+      try {
+        localStorage.setItem(PANEL_HIDDEN_KEY, hidden ? "0" : "1");
+      } catch {
+        // Storage blocked (private mode): the toggle still works, just isn't remembered.
+      }
+      return !hidden;
+    });
+  // Side-panel sections that are expanded. Surface + overlays start open:
+  // they're what people reach for first.
+  const [openSections, setOpenSections] = useState(
+    () => new Set(["surface", "overlays"]),
+  );
+  const toggleSection = (id) =>
+    setOpenSections((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   // --- Terrain data (loaded once per bbox) ---
   const [terrain, setTerrain] = useState({ status: "loading" });
   const [trackedBbox, setTrackedBbox] = useState(bbox);
@@ -128,24 +172,34 @@ export default function Viewer3D({ bbox, onBack }) {
   }, [bbox]);
 
   // --- View options ---
-  const [exaggeration, setExaggeration] = useState(1);
-  const [surface, setSurface] = useState("imagery"); // 'imagery' | 'hypsometric'
-  const [showBuildings, setShowBuildings] = useState(false);
-  const [showWater, setShowWater] = useState(false);
-  const [waterOffset, setWaterOffset] = useState(0); // meters
+  const [exaggeration, setExaggeration] = useState(iv.exaggeration ?? 1);
+  const [surface, setSurface] = useState(iv.surface ?? "imagery"); // 'imagery' | 'hypsometric'
+  const [showBuildings, setShowBuildings] = useState(!!ivLayers.showBuildings);
+  const [showWater, setShowWater] = useState(!!ivLayers.showWater);
+  const [waterOffset, setWaterOffset] = useState(iv.waterOffset ?? 0); // meters
   const [waterSettingsOpen, setWaterSettingsOpen] = useState(false);
-  const [showRoads, setShowRoads] = useState(false);
+  const [showRoads, setShowRoads] = useState(!!ivLayers.showRoads);
   const [roads, setRoads] = useState({ status: "idle" });
-  const [showVegetation, setShowVegetation] = useState(false);
-  const [vegetation, setVegetation] = useState({ status: "idle" });
-  const [showContours, setShowContours] = useState(false);
-  const [contourSpacing, setContourSpacing] = useState(50); // meters
+  const [showVegetation, setShowVegetation] = useState(
+    !!ivLayers.showVegetation,
+  );
+  // One land-cover fetch feeds both the 3D vegetation layer and the land-use
+  // surface texture.
+  const [landcover, setLandcover] = useState({ status: "idle" });
+  const [landuseOpacity, setLanduseOpacity] = useState(
+    iv.landuseOpacity ?? 0.65,
+  );
+  const [treeDensity, setTreeDensity] = useState(iv.treeDensity ?? 1); // multiplier
+  const [showContours, setShowContours] = useState(!!ivLayers.showContours);
+  const [contourSpacing, setContourSpacing] = useState(iv.contourSpacing ?? 50); // meters
   const [contourSettingsOpen, setContourSettingsOpen] = useState(false);
-  const [contourColor, setContourColor] = useState("#ffffff");
-  const [contourWidth, setContourWidth] = useState(2);
-  const [contourOpacity, setContourOpacity] = useState(0.9);
-  const [showFlood, setShowFlood] = useState(false);
-  const [floodLevel, setFloodLevel] = useState(0); // meters
+  const [contourColor, setContourColor] = useState(
+    iv.contourColor ?? "#ffffff",
+  );
+  const [contourWidth, setContourWidth] = useState(iv.contourWidth ?? 2);
+  const [contourOpacity, setContourOpacity] = useState(
+    iv.contourOpacity ?? 0.9,
+  );
   const [profileTool, setProfileTool] = useState(false);
   const [profilePoints, setProfilePoints] = useState([]); // [{x,y,z}, ...] in scene coords
   const [previewPoint, setPreviewPoint] = useState(null); // live cursor while picking second point
@@ -155,7 +209,7 @@ export default function Viewer3D({ bbox, onBack }) {
   const [hypsoBandM, setHypsoBandM] = useState(50);
   const [hypsoBandAuto, setHypsoBandAuto] = useState(null);
   const roadsCacheRef = useRef({});
-  const vegetationCacheRef = useRef({});
+  const landcoverCacheRef = useRef({});
   const exporterRef = useRef(null);
   const [exporting, setExporting] = useState(false);
 
@@ -200,7 +254,43 @@ export default function Viewer3D({ bbox, onBack }) {
     );
   }, [terrain, pixelSizeM, hillshadeZ]);
 
-  const activeTexture = (() => {
+  // Land-use class grid at satellite resolution (same Web Mercator crop as
+  // the heightmap), reused by the texture and the per-class area stats.
+  const landuseGrid = useMemo(() => {
+    if (terrain.status !== "ready" || landcover.status !== "ready") return null;
+    const { width, height } = terrain.satellite;
+    return {
+      cells: rasterizeLanduse(landcover.data.landuse, bbox, width, height),
+      width,
+      height,
+    };
+  }, [terrain, landcover, bbox]);
+
+  const landuseCanvas = useMemo(() => {
+    if (!landuseGrid || surface !== "landuse") return null;
+    return buildLanduseCanvas(
+      landuseGrid.cells,
+      terrain.satellite,
+      landuseOpacity,
+    );
+  }, [landuseGrid, surface, terrain, landuseOpacity]);
+
+  // Area of one land-use grid cell, derived from the heightmap's pixel size.
+  const landusePixelAreaM2 = useMemo(() => {
+    if (!landuseGrid || !pixelSizeM) return null;
+    const { width: hmW, height: hmH } = terrain.heightmap;
+    return (
+      (pixelSizeM * pixelSizeM * hmW * hmH) /
+      (landuseGrid.width * landuseGrid.height)
+    );
+  }, [landuseGrid, pixelSizeM, terrain]);
+
+  const landuseStats = useMemo(() => {
+    if (!landuseGrid || !landusePixelAreaM2) return null;
+    return landuseAreaStats(landuseGrid.cells, landusePixelAreaM2);
+  }, [landuseGrid, landusePixelAreaM2]);
+
+  const baseTexture = (() => {
     if (terrain.status !== "ready") return null;
     switch (surface) {
       case "imagery":
@@ -213,10 +303,46 @@ export default function Viewer3D({ bbox, onBack }) {
         return aspectCanvas;
       case "hillshade":
         return hillshadeCanvas;
+      case "landuse":
+        // Fall back to imagery while the land-cover fetch is in flight.
+        return landuseCanvas ?? terrain.satellite;
       default:
         return terrain.satellite;
     }
   })();
+
+  // Vegetation ground cover, painted into the terrain texture instead of
+  // floating planes, so it drapes over relief exactly like the imagery.
+  const vegetationGrid = useMemo(() => {
+    if (!showVegetation || terrain.status !== "ready") return null;
+    if (landcover.status !== "ready") return null;
+    const { width, height } = terrain.satellite;
+    const idOf = (p) => VEGETATION_KINDS.findIndex((k) => k.key === p.kind) + 1;
+    return {
+      cells: rasterizePolygons(
+        landcover.data.vegetation,
+        bbox,
+        width,
+        height,
+        idOf,
+      ),
+      width,
+      height,
+    };
+  }, [showVegetation, terrain, landcover, bbox]);
+
+  // In land-use mode the classes already paint vegetation, so skip the tint.
+  const activeTexture = useMemo(() => {
+    if (!baseTexture || !vegetationGrid || surface === "landuse")
+      return baseTexture;
+    return paintClassGrid(
+      baseTexture,
+      vegetationGrid.cells,
+      VEGETATION_KINDS.map((k) => k.color),
+      0.55,
+      vegetationGrid,
+    );
+  }, [baseTexture, vegetationGrid, surface]);
 
   // Projector + sampler tied to current scale/heightmap
   const project = useMemo(
@@ -367,45 +493,38 @@ export default function Viewer3D({ bbox, onBack }) {
     };
   }, [showRoads, bbox]);
 
+  const needLandcover = showVegetation || surface === "landuse";
   useEffect(() => {
-    if (!showVegetation) return;
+    if (!needLandcover) return;
     const key = `${bbox.west},${bbox.south},${bbox.east},${bbox.north}`;
-    const cached = vegetationCacheRef.current[key];
+    const cached = landcoverCacheRef.current[key];
     if (cached) {
-      setVegetation({ status: "ready", data: cached });
+      setLandcover({ status: "ready", data: cached });
       return;
     }
     let cancelled = false;
-    setVegetation({ status: "loading" });
-    fetchVegetation(bbox)
+    setLandcover({ status: "loading" });
+    fetchLandcover(bbox)
       .then((data) => {
         if (cancelled) return;
-        vegetationCacheRef.current[key] = data;
-        setVegetation({ status: "ready", data });
+        landcoverCacheRef.current[key] = data;
+        setLandcover({ status: "ready", data });
       })
       .catch((err) => {
         if (cancelled) return;
-        setVegetation({ status: "error", error: err.message });
+        setLandcover({ status: "error", error: err.message });
       });
     return () => {
       cancelled = true;
     };
-  }, [showVegetation, bbox]);
+  }, [needLandcover, bbox]);
 
-  // --- Flood level initialization ---
-  // Pick a sensible default flood level (midpoint of the terrain's elevation
-  // range) the first time each heightmap loads. Tracking the heightmap object
-  // means we re-initialize on bbox change but not on every render.
-  const [floodInitForHM, setFloodInitForHM] = useState(null);
-  if (terrain.status === "ready" && floodInitForHM !== terrain.heightmap) {
-    setFloodInitForHM(terrain.heightmap);
-    const mid =
-      (terrain.heightmap.minElevation + terrain.heightmap.maxElevation) / 2;
-    setFloodLevel(Math.round(mid));
-  }
+  // A shared link overrides the auto-picked defaults below, but only for the
+  // AOI it was made for.
+  const sharedFor = (key) => (iv.bbox === bbox ? iv[key] : undefined);
 
   // Auto-pick a hillshade z-factor so the first paint has visible contrast.
-  // Same pattern as floodInitForHM above.
+  // setState-during-render: re-runs once per heightmap, not every render.
   const [hillshadeInitForHM, setHillshadeInitForHM] = useState(null);
   if (
     terrain.status === "ready" &&
@@ -415,11 +534,11 @@ export default function Viewer3D({ bbox, onBack }) {
     setHillshadeInitForHM(terrain.heightmap);
     const z = suggestHillshadeZFactor(terrain.heightmap, pixelSizeM);
     setHillshadeZAuto(z);
-    setHillshadeZ(z);
+    setHillshadeZ(sharedFor("hillshadeZ") ?? z);
   }
 
   // Auto-stretch the hypsometric ramp to the AOI's elevation range. Same
-  // setState-during-render pattern as the two blocks above.
+  // setState-during-render pattern as the block above.
   const [hypsoInitForHM, setHypsoInitForHM] = useState(null);
   if (terrain.status === "ready" && hypsoInitForHM !== terrain.heightmap) {
     setHypsoInitForHM(terrain.heightmap);
@@ -428,13 +547,8 @@ export default function Viewer3D({ bbox, onBack }) {
       terrain.heightmap.maxElevation,
     );
     setHypsoBandAuto(b);
-    setHypsoBandM(Math.max(1, Math.round(b)));
+    setHypsoBandM(sharedFor("hypsoBandM") ?? Math.max(1, Math.round(b)));
   }
-
-  const flood = useMemo(() => {
-    if (!showFlood || terrain.status !== "ready" || !pixelSizeM) return null;
-    return floodStats(terrain.heightmap, floodLevel, pixelSizeM * pixelSizeM);
-  }, [showFlood, terrain, floodLevel, pixelSizeM]);
 
   // --- Overlay geometries ---
   const buildingsGeometry = useMemo(() => {
@@ -500,47 +614,105 @@ export default function Viewer3D({ bbox, onBack }) {
   }, [showVegetation, terrain, pixelSizeM]);
 
   const vegetationGeometry = useMemo(() => {
-    if (!showVegetation || vegetation.status !== "ready" || !project)
+    if (!showVegetation || landcover.status !== "ready" || !project)
       return null;
-    return buildVegetationGeometry(vegetation.data, {
+    return buildVegetationGeometry(landcover.data.vegetation, {
       project,
-      sampleElevation,
       sceneElevation: makeSceneXZElevationSampler(
         terrain.heightmap,
         buildResult.bounds,
       ),
       verticalScale: buildResult.scale.verticalScale,
-      metersToUnits: buildResult.scale.metersToUnits,
       bbox,
       slope: vegetationSlope,
       heightmap: terrain.heightmap,
       bounds: buildResult.bounds,
+      densityMultiplier: treeDensity,
     });
   }, [
     showVegetation,
-    vegetation,
+    landcover,
     project,
-    sampleElevation,
     buildResult,
     terrain,
     bbox,
     vegetationSlope,
+    treeDensity,
   ]);
 
+  const treeCount = useMemo(() => {
+    if (!vegetationGeometry) return 0;
+    return Object.values(vegetationGeometry.treeInstances).reduce(
+      (n, list) => n + list.length,
+      0,
+    );
+  }, [vegetationGeometry]);
+
+  const sharedCamera = sharedFor("camera");
+  const cameraTarget = sharedCamera?.target ?? [0, 0, 0];
   const cameraPosition = useMemo(() => {
+    if (sharedCamera) return sharedCamera.position;
     if (!buildResult) return [200, 200, 200];
     const d = Math.max(
       buildResult.bounds.sceneWidth,
       buildResult.bounds.sceneDepth,
     );
     return [d * 0.9, d * 0.8, d * 0.9];
-  }, [buildResult]);
+  }, [buildResult, sharedCamera]);
+
+  // --- Share link ---
+  const controlsRef = useRef(null);
+  const [shareStatus, setShareStatus] = useState("idle"); // 'idle' | 'copied' | 'failed'
+  const shareTimerRef = useRef(null);
+  useEffect(() => () => clearTimeout(shareTimerRef.current), []);
+
+  const handleShare = async () => {
+    const controls = controlsRef.current;
+    const url = buildShareUrl({
+      bbox,
+      surface,
+      layers: {
+        showBuildings,
+        showWater,
+        showRoads,
+        showVegetation,
+        showContours,
+      },
+      exaggeration,
+      contourSpacing,
+      contourColor,
+      contourWidth,
+      contourOpacity,
+      hillshadeZ,
+      hypsoBandM,
+      landuseOpacity,
+      treeDensity,
+      waterOffset,
+      camera: controls
+        ? {
+            position: controls.object.position.toArray(),
+            target: controls.target.toArray(),
+          }
+        : undefined,
+    });
+    // Keep the address bar in sync, so a reload restores the same view.
+    window.history.replaceState(null, "", url);
+    let status = "copied";
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      status = "failed";
+    }
+    setShareStatus(status);
+    clearTimeout(shareTimerRef.current);
+    shareTimerRef.current = setTimeout(() => setShareStatus("idle"), 2000);
+  };
 
   const osmInUse =
     (showBuildings && buildings.status === "ready") ||
     (showWater && water.status === "ready") ||
     (showRoads && roads.status === "ready") ||
-    (showVegetation && vegetation.status === "ready");
+    ((showVegetation || surface === "landuse") && landcover.status === "ready");
 
   const handleTerrainClick = (point) => {
     if (!profileTool) return;
@@ -660,6 +832,27 @@ export default function Viewer3D({ bbox, onBack }) {
     : null;
   const regionCountry = regionAddress?.country;
 
+  // One-line state shown on collapsed section headers.
+  const surfaceSummary = {
+    imagery: t.satelliteImagery,
+    hypsometric: t.hypsometricTint,
+    hillshade: t.hillshade,
+    slope: t.slope,
+    aspect: t.aspect,
+    landuse: t.landuse,
+  }[surface];
+  const activeOverlays = [
+    showBuildings,
+    showWater,
+    showRoads,
+    showVegetation,
+  ].filter(Boolean).length;
+  const overlaysSummary = t.activeCount(activeOverlays);
+  const terrainSummary = `${exaggeration.toFixed(1)}×${
+    showContours ? ` · ${t.contourLines}` : ""
+  }`;
+  const toolsSummary = profileTool ? t.measureTool : null;
+
   return (
     <div className={styles.viewer}>
       {terrain.status === "loading" && (
@@ -717,13 +910,6 @@ export default function Viewer3D({ bbox, onBack }) {
               opacity={contourOpacity}
             />
           )}
-          {showFlood && (
-            <FloodPlane
-              bounds={buildResult.bounds}
-              scale={buildResult.scale}
-              level={floodLevel}
-            />
-          )}
           {committedProfileLinePoints && (
             <ProfileLine points={committedProfileLinePoints} />
           )}
@@ -760,22 +946,148 @@ export default function Viewer3D({ bbox, onBack }) {
           />
           <SceneExporter ref={exporterRef} />
           <OrbitControls
+            ref={controlsRef}
             enableDamping
             dampingFactor={0.05}
             minDistance={50}
             maxDistance={1500}
-            target={[0, 0, 0]}
+            target={cameraTarget}
           />
         </Canvas>
       )}
 
-      <button type="button" className={styles.backButton} onClick={onBack}>
-        {t.backToMap}
-      </button>
+      <div className={styles.toolbar}>
+        <button
+          type="button"
+          className={`${styles.toolbarButton} ${styles.backButton}`}
+          onClick={onBack}
+        >
+          {t.backToMap}
+        </button>
+        {terrain.status === "ready" && buildResult && (
+          <InfoPopover label={t.infoSection}>
+            <div className={styles.infoGrid}>
+              <span>{t.infoRegion}</span>
+              <span className={styles.infoValue}>
+                {region.status === "loading" && (
+                  <span className={styles.muted}>{t.infoLoading}</span>
+                )}
+                {region.status === "ready" && regionPlace && (
+                  <>
+                    {regionPlace}
+                    {regionCountry && (
+                      <>
+                        <br />
+                        {regionCountry}
+                      </>
+                    )}
+                  </>
+                )}
+              </span>
+
+              <span>{t.infoCenter}</span>
+              <span className={styles.infoValue}>
+                {Math.abs(centerLat).toFixed(5)}° {centerLat >= 0 ? "N" : "S"}
+                {"  "}
+                {Math.abs(centerLon).toFixed(5)}° {centerLon >= 0 ? "E" : "W"}
+              </span>
+
+              <span>{t.infoBounds}</span>
+              <span className={styles.infoValue}>
+                W {bbox.west.toFixed(2)}° E {bbox.east.toFixed(2)}° S{" "}
+                {bbox.south.toFixed(2)}° N {bbox.north.toFixed(2)}°
+              </span>
+
+              <span>{t.areaLabel}</span>
+              <span className={styles.infoValue}>
+                {(
+                  (buildResult.scale.widthM * buildResult.scale.depthM) /
+                  1_000_000
+                ).toFixed(1)}{" "}
+                km²
+              </span>
+
+              <span>{t.elevationLabel}</span>
+              <span className={styles.infoValue}>
+                {Math.round(terrain.heightmap.minElevation)}–
+                {Math.round(terrain.heightmap.maxElevation)} m
+              </span>
+
+              {pixelSizeM != null && (
+                <>
+                  <span>{t.infoDEMRes}</span>
+                  <span className={styles.infoValue}>
+                    ~{Math.round(pixelSizeM)}m / px
+                  </span>
+                </>
+              )}
+
+              {terrainQuality && (
+                <>
+                  <span>{t.terrainQualityLabel}</span>
+                  <span className={styles.infoValue}>
+                    <span style={{ color: terrainQuality.color }}>
+                      {
+                        {
+                          excellent: t.qualityExcellent,
+                          good: t.qualityGood,
+                          moderate: t.qualityModerate,
+                          low: t.qualityLow,
+                        }[terrainQuality.key]
+                      }
+                    </span>{" "}
+                    <InfoTooltip text={t.terrainQualityInfo} />
+                  </span>
+                </>
+              )}
+            </div>
+          </InfoPopover>
+        )}
+      </div>
+
+      {terrain.status === "ready" && buildResult && (
+        <button
+          type="button"
+          className={`${styles.toolbarButton} ${styles.panelToggle}${
+            panelHidden ? ` ${styles.panelToggleCollapsed}` : ""
+          }`}
+          onClick={togglePanelHidden}
+          aria-label={panelHidden ? t.showPanel : t.hidePanel}
+          aria-expanded={!panelHidden}
+          title={panelHidden ? t.showPanel : t.hidePanel}
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            {/* » hides (panel slides out right), « brings it back */}
+            {panelHidden ? (
+              <>
+                <polyline points="11 17 6 12 11 7" />
+                <polyline points="18 17 13 12 18 7" />
+              </>
+            ) : (
+              <>
+                <polyline points="13 17 18 12 13 7" />
+                <polyline points="6 17 11 12 6 7" />
+              </>
+            )}
+          </svg>
+        </button>
+      )}
 
       {terrain.status === "ready" && buildResult && (
         <div
-          className={`${styles.panel}${panelOpen ? ` ${styles.panelOpen}` : ""}`}
+          className={`${styles.panel}${panelOpen ? ` ${styles.panelOpen}` : ""}${
+            panelHidden ? ` ${styles.panelHidden}` : ""
+          }`}
         >
           <div
             className={styles.panelHandle}
@@ -800,562 +1112,536 @@ export default function Viewer3D({ bbox, onBack }) {
             </svg>
           </div>
           <div className={styles.panelScroll}>
-            <div className={styles.section}>
-              <button
-                type="button"
-                className={styles.sectionHeader}
-                onClick={() => setInfoOpen((o) => !o)}
-                aria-expanded={infoOpen}
-              >
-                <span>{t.infoSection}</span>
-                <svg
-                  className={`${styles.sectionChevron}${infoOpen ? ` ${styles.sectionChevronOpen}` : ""}`}
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </button>
-              <div
-                className={`${styles.sectionBody}${
-                  infoOpen ? ` ${styles.sectionBodyOpen}` : ""
-                }`}
-              >
-                <div className={styles.infoGrid}>
-                  <span>{t.infoRegion}</span>
-                  <span className={styles.infoValue}>
-                    {region.status === "loading" && (
-                      <span className={styles.muted}>{t.infoLoading}</span>
-                    )}
-                    {region.status === "ready" && regionPlace && (
-                      <>
-                        {regionPlace}
-                        {regionCountry && (
-                          <>
-                            <br />
-                            {regionCountry}
-                          </>
-                        )}
-                      </>
-                    )}
-                  </span>
-
-                  <span>{t.infoCenter}</span>
-                  <span className={styles.infoValue}>
-                    {Math.abs(centerLat).toFixed(5)}°{" "}
-                    {centerLat >= 0 ? "N" : "S"}
-                    {"  "}
-                    {Math.abs(centerLon).toFixed(5)}°{" "}
-                    {centerLon >= 0 ? "E" : "W"}
-                  </span>
-
-                  <span>{t.infoBounds}</span>
-                  <span className={styles.infoValue}>
-                    W {bbox.west.toFixed(2)}° E {bbox.east.toFixed(2)}° S{" "}
-                    {bbox.south.toFixed(2)}° N {bbox.north.toFixed(2)}°
-                  </span>
-
-                  <span>{t.areaLabel}</span>
-                  <span className={styles.infoValue}>
-                    {(
-                      (buildResult.scale.widthM * buildResult.scale.depthM) /
-                      1_000_000
-                    ).toFixed(1)}{" "}
-                    km²
-                  </span>
-
-                  <span>{t.elevationLabel}</span>
-                  <span className={styles.infoValue}>
-                    {Math.round(terrain.heightmap.minElevation)}–
-                    {Math.round(terrain.heightmap.maxElevation)} m
-                  </span>
-
-                  {pixelSizeM != null && (
-                    <>
-                      <span>{t.infoDEMRes}</span>
-                      <span className={styles.infoValue}>
-                        ~{Math.round(pixelSizeM)}m / px
-                      </span>
-                    </>
-                  )}
-
-                  {terrainQuality && (
-                    <>
-                      <span>{t.terrainQualityLabel}</span>
-                      <span className={styles.infoValue}>
-                        <span style={{ color: terrainQuality.color }}>
-                          {
-                            {
-                              excellent: t.qualityExcellent,
-                              good: t.qualityGood,
-                              moderate: t.qualityModerate,
-                              low: t.qualityLow,
-                            }[terrainQuality.key]
-                          }
-                        </span>{" "}
-                        <InfoTooltip text={t.terrainQualityInfo} />
-                      </span>
-                    </>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            <div className={styles.section}>
-              <button
-                type="button"
-                className={styles.sectionHeader}
-                onClick={() => setAnalysisOpen((o) => !o)}
-                aria-expanded={analysisOpen}
-              >
-                <span>{t.analysisSection}</span>
-                <svg
-                  className={`${styles.sectionChevron}${analysisOpen ? ` ${styles.sectionChevronOpen}` : ""}`}
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </button>
-              <div
-                className={`${styles.sectionBody}${
-                  analysisOpen ? ` ${styles.sectionBodyOpen}` : ""
-                }`}
-              >
-                <fieldset className={styles.group}>
-                  <legend>{t.surface}</legend>
-                  <label className={styles.radio}>
-                    <input
-                      type="radio"
-                      name="surface"
-                      checked={surface === "imagery"}
-                      onChange={() => setSurface("imagery")}
-                    />
-                    {t.satelliteImagery}
-                  </label>
-                  <label className={styles.radio}>
-                    <input
-                      type="radio"
-                      name="surface"
-                      checked={surface === "hypsometric"}
-                      onChange={() => setSurface("hypsometric")}
-                    />
-                    {t.hypsometricTint}
-                  </label>
-                  <label className={styles.radio}>
-                    <input
-                      type="radio"
-                      name="surface"
-                      checked={surface === "hillshade"}
-                      onChange={() => setSurface("hillshade")}
-                    />
-                    {t.hillshade}
-                  </label>
-                  <label className={styles.radio}>
-                    <input
-                      type="radio"
-                      name="surface"
-                      checked={surface === "slope"}
-                      onChange={() => setSurface("slope")}
-                    />
-                    {t.slope}
-                  </label>
-                  <label className={styles.radio}>
-                    <input
-                      type="radio"
-                      name="surface"
-                      checked={surface === "aspect"}
-                      onChange={() => setSurface("aspect")}
-                    />
-                    {t.aspect}
-                  </label>
-                  {surface === "hillshade" && (
-                    <label className={styles.slider}>
-                      <span>{t.zFactor}</span>
-                      <span className={styles.value}>
-                        {hillshadeZ.toFixed(1)}×
-                        {hillshadeZAuto != null && (
-                          <span className={styles.muted}>
-                            {" "}
-                            ({t.auto} {hillshadeZAuto.toFixed(1)}×)
-                          </span>
-                        )}
-                      </span>
-                      <input
-                        type="range"
-                        min={1}
-                        max={20}
-                        step={0.5}
-                        value={hillshadeZ}
-                        onChange={(e) =>
-                          setHillshadeZ(parseFloat(e.target.value))
-                        }
-                      />
-                    </label>
-                  )}
-                  {surface === "hypsometric" && (
-                    <label className={styles.slider}>
-                      <span>{t.bandWidth}</span>
-                      <span className={styles.value}>
-                        {hypsoBandM} m
-                        {hypsoBandAuto != null && (
-                          <span className={styles.muted}>
-                            {" "}
-                            ({t.auto} {Math.round(hypsoBandAuto)})
-                          </span>
-                        )}
-                      </span>
-                      <input
-                        type="range"
-                        min={1}
-                        max={500}
-                        step={1}
-                        value={hypsoBandM}
-                        onChange={(e) =>
-                          setHypsoBandM(parseInt(e.target.value, 10))
-                        }
-                      />
-                    </label>
-                  )}
-                </fieldset>
-
-                <fieldset className={styles.group}>
-                  <legend>{t.overlays}</legend>
-                  <label className={styles.check}>
-                    <input
-                      type="checkbox"
-                      checked={showBuildings}
-                      onChange={(e) => setShowBuildings(e.target.checked)}
-                    />
-                    {t.buildings}
-                    {buildings.status === "loading" && (
-                      <span className={styles.muted}> {t.loading}</span>
-                    )}
-                    {buildings.status === "error" && (
-                      <span className={styles.error}> {t.failed}</span>
-                    )}
-                  </label>
-                  <div className={styles.checkRow}>
-                    <label className={styles.check}>
-                      <input
-                        type="checkbox"
-                        checked={showWater}
-                        onChange={(e) => setShowWater(e.target.checked)}
-                      />
-                      {t.water}
-                      {water.status === "loading" && (
-                        <span className={styles.muted}> {t.loading}</span>
-                      )}
-                      {water.status === "error" && (
-                        <span className={styles.error}> {t.failed}</span>
-                      )}
-                      {water.status === "ready" &&
-                        water.data.tier &&
-                        water.data.tier !== "full" && (
-                          <span
-                            className={styles.muted}
-                            title={water.data.tierDescription}
-                          >
-                            {" "}
-                            ({t.reducedPrefix} {water.data.tier})
-                          </span>
-                        )}
-                    </label>
-                    <button
-                      type="button"
-                      className={`${styles.gearButton} ${
-                        waterSettingsOpen ? styles.gearActive : ""
-                      }`}
-                      onClick={() => setWaterSettingsOpen(!waterSettingsOpen)}
-                      disabled={!showWater}
-                      aria-label={t.waterSettings}
-                      title={t.waterSettings}
-                    >
-                      <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <circle cx="12" cy="12" r="3" />
-                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                      </svg>
-                    </button>
-                  </div>
-                  <label className={styles.check}>
-                    <input
-                      type="checkbox"
-                      checked={showRoads}
-                      onChange={(e) => setShowRoads(e.target.checked)}
-                    />
-                    {t.roads}
-                    {roads.status === "loading" && (
-                      <span className={styles.muted}> {t.loading}</span>
-                    )}
-                    {roads.status === "error" && (
-                      <span className={styles.error}> {t.failed}</span>
-                    )}
-                  </label>
-                  <label className={styles.check}>
-                    <input
-                      type="checkbox"
-                      checked={showVegetation}
-                      onChange={(e) => setShowVegetation(e.target.checked)}
-                    />
-                    {t.vegetation}
-                    {vegetation.status === "loading" && (
-                      <span className={styles.muted}> {t.loading}</span>
-                    )}
-                    {vegetation.status === "error" && (
-                      <span className={styles.error}> {t.failed}</span>
-                    )}
-                  </label>
-                  {showWater && waterSettingsOpen && (
-                    <div className={styles.subPanel}>
-                      <label className={styles.slider}>
-                        <span>{t.yOffset}</span>
-                        <span className={styles.value}>
-                          {waterOffset >= 0 ? "+" : ""}
-                          {waterOffset.toFixed(1)} m
-                        </span>
-                        <input
-                          type="range"
-                          min={-50}
-                          max={50}
-                          step={0.5}
-                          value={waterOffset}
-                          onChange={(e) =>
-                            setWaterOffset(parseFloat(e.target.value))
-                          }
-                        />
-                      </label>
-                    </div>
-                  )}
-                </fieldset>
-
-                <fieldset className={styles.group}>
-                  <legend>{t.terrain}</legend>
+            <PanelSection
+              id="surface"
+              icon="surface"
+              title={t.surface}
+              summary={surfaceSummary}
+              open={openSections.has("surface")}
+              onToggle={() => toggleSection("surface")}
+            >
+              <label className={styles.radio}>
+                <input
+                  type="radio"
+                  name="surface"
+                  checked={surface === "imagery"}
+                  onChange={() => setSurface("imagery")}
+                />
+                {t.satelliteImagery}
+              </label>
+              <label className={styles.radio}>
+                <input
+                  type="radio"
+                  name="surface"
+                  checked={surface === "hypsometric"}
+                  onChange={() => setSurface("hypsometric")}
+                />
+                {t.hypsometricTint}
+              </label>
+              <label className={styles.radio}>
+                <input
+                  type="radio"
+                  name="surface"
+                  checked={surface === "hillshade"}
+                  onChange={() => setSurface("hillshade")}
+                />
+                {t.hillshade}
+              </label>
+              <label className={styles.radio}>
+                <input
+                  type="radio"
+                  name="surface"
+                  checked={surface === "slope"}
+                  onChange={() => setSurface("slope")}
+                />
+                {t.slope}
+              </label>
+              <label className={styles.radio}>
+                <input
+                  type="radio"
+                  name="surface"
+                  checked={surface === "aspect"}
+                  onChange={() => setSurface("aspect")}
+                />
+                {t.aspect}
+              </label>
+              <label className={styles.radio}>
+                <input
+                  type="radio"
+                  name="surface"
+                  checked={surface === "landuse"}
+                  onChange={() => setSurface("landuse")}
+                />
+                {t.landuse}
+                {surface === "landuse" && landcover.status === "loading" && (
+                  <span className={styles.muted}> {t.loading}</span>
+                )}
+                {surface === "landuse" && landcover.status === "error" && (
+                  <span className={styles.error}> {t.failed}</span>
+                )}
+              </label>
+              {surface === "landuse" && (
+                <>
                   <label className={styles.slider}>
-                    <span>{t.verticalExaggeration}</span>
+                    <span>{t.opacity}</span>
                     <span className={styles.value}>
-                      {exaggeration.toFixed(1)}×
+                      {Math.round(landuseOpacity * 100)}%
+                    </span>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={1}
+                      step={0.05}
+                      value={landuseOpacity}
+                      onChange={(e) =>
+                        setLanduseOpacity(parseFloat(e.target.value))
+                      }
+                    />
+                  </label>
+                  {landuseStats && (
+                    <ul className={styles.legend}>
+                      {LANDUSE_CLASSES.map((c) => (
+                        <li key={c.key}>
+                          <span
+                            className={styles.swatch}
+                            style={{
+                              background: `rgb(${c.color.join(",")})`,
+                            }}
+                          />
+                          <span>{t.landuseClasses[c.key]}</span>
+                          <span className={styles.muted}>
+                            {(
+                              (landuseStats.byClass[c.key] /
+                                landuseStats.totalM2) *
+                              100
+                            ).toFixed(1)}
+                            %
+                          </span>
+                        </li>
+                      ))}
+                      <li className={`${styles.muted} ${styles.legendNote}`}>
+                        {t.landuseUnmapped}{" "}
+                        {(
+                          (landuseStats.unclassifiedM2 / landuseStats.totalM2) *
+                          100
+                        ).toFixed(1)}
+                        %
+                      </li>
+                    </ul>
+                  )}
+                </>
+              )}
+              {surface === "hillshade" && (
+                <label className={styles.slider}>
+                  <span>{t.zFactor}</span>
+                  <span className={styles.value}>
+                    {hillshadeZ.toFixed(1)}×
+                    {hillshadeZAuto != null && (
+                      <span className={styles.muted}>
+                        {" "}
+                        ({t.auto} {hillshadeZAuto.toFixed(1)}×)
+                      </span>
+                    )}
+                  </span>
+                  <input
+                    type="range"
+                    min={1}
+                    max={20}
+                    step={0.5}
+                    value={hillshadeZ}
+                    onChange={(e) => setHillshadeZ(parseFloat(e.target.value))}
+                  />
+                </label>
+              )}
+              {surface === "hypsometric" && (
+                <label className={styles.slider}>
+                  <span>{t.bandWidth}</span>
+                  <span className={styles.value}>
+                    {hypsoBandM} m
+                    {hypsoBandAuto != null && (
+                      <span className={styles.muted}>
+                        {" "}
+                        ({t.auto} {Math.round(hypsoBandAuto)})
+                      </span>
+                    )}
+                  </span>
+                  <input
+                    type="range"
+                    min={1}
+                    max={500}
+                    step={1}
+                    value={hypsoBandM}
+                    onChange={(e) =>
+                      setHypsoBandM(parseInt(e.target.value, 10))
+                    }
+                  />
+                </label>
+              )}
+            </PanelSection>
+            <PanelSection
+              id="overlays"
+              icon="overlays"
+              title={t.overlays}
+              summary={overlaysSummary}
+              open={openSections.has("overlays")}
+              onToggle={() => toggleSection("overlays")}
+            >
+              <label className={styles.check}>
+                <input
+                  type="checkbox"
+                  checked={showBuildings}
+                  onChange={(e) => setShowBuildings(e.target.checked)}
+                />
+                {t.buildings}
+                {buildings.status === "loading" && (
+                  <span className={styles.muted}> {t.loading}</span>
+                )}
+                {buildings.status === "error" && (
+                  <span className={styles.error}> {t.failed}</span>
+                )}
+              </label>
+              <div className={styles.checkRow}>
+                <label className={styles.check}>
+                  <input
+                    type="checkbox"
+                    checked={showWater}
+                    onChange={(e) => setShowWater(e.target.checked)}
+                  />
+                  {t.water}
+                  {water.status === "loading" && (
+                    <span className={styles.muted}> {t.loading}</span>
+                  )}
+                  {water.status === "error" && (
+                    <span className={styles.error}> {t.failed}</span>
+                  )}
+                  {water.status === "ready" &&
+                    water.data.tier &&
+                    water.data.tier !== "full" && (
+                      <span
+                        className={styles.muted}
+                        title={water.data.tierDescription}
+                      >
+                        {" "}
+                        ({t.reducedPrefix} {water.data.tier})
+                      </span>
+                    )}
+                </label>
+                <button
+                  type="button"
+                  className={`${styles.gearButton} ${
+                    waterSettingsOpen ? styles.gearActive : ""
+                  }`}
+                  onClick={() => setWaterSettingsOpen(!waterSettingsOpen)}
+                  disabled={!showWater}
+                  aria-label={t.waterSettings}
+                  title={t.waterSettings}
+                >
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                  </svg>
+                </button>
+              </div>
+              <label className={styles.check}>
+                <input
+                  type="checkbox"
+                  checked={showRoads}
+                  onChange={(e) => setShowRoads(e.target.checked)}
+                />
+                {t.roads}
+                {roads.status === "loading" && (
+                  <span className={styles.muted}> {t.loading}</span>
+                )}
+                {roads.status === "error" && (
+                  <span className={styles.error}> {t.failed}</span>
+                )}
+              </label>
+              <label className={styles.check}>
+                <input
+                  type="checkbox"
+                  checked={showVegetation}
+                  onChange={(e) => setShowVegetation(e.target.checked)}
+                />
+                {t.vegetation}
+                {showVegetation && landcover.status === "loading" && (
+                  <span className={styles.muted}> {t.loading}</span>
+                )}
+                {showVegetation && landcover.status === "error" && (
+                  <span className={styles.error}> {t.failed}</span>
+                )}
+              </label>
+              {showVegetation && (
+                <div className={styles.subPanel}>
+                  <label className={styles.slider}>
+                    <span>{t.treeDensity}</span>
+                    <span className={styles.value}>
+                      {treeDensity.toFixed(2)}×
+                      {vegetationGeometry && (
+                        <span className={styles.muted}>
+                          {" "}
+                          ({treeCount.toLocaleString(lang)} {t.trees}
+                          {treeCount >= MAX_TREES_TOTAL * 0.95
+                            ? `, ${t.treeCap}`
+                            : ""}
+                          )
+                        </span>
+                      )}
+                    </span>
+                    <input
+                      type="range"
+                      min={0.25}
+                      max={4}
+                      step={0.25}
+                      value={treeDensity}
+                      onChange={(e) =>
+                        setTreeDensity(parseFloat(e.target.value))
+                      }
+                    />
+                  </label>
+                </div>
+              )}
+              {showWater && waterSettingsOpen && (
+                <div className={styles.subPanel}>
+                  <label className={styles.slider}>
+                    <span>{t.yOffset}</span>
+                    <span className={styles.value}>
+                      {waterOffset >= 0 ? "+" : ""}
+                      {waterOffset.toFixed(1)} m
+                    </span>
+                    <input
+                      type="range"
+                      min={-50}
+                      max={50}
+                      step={0.5}
+                      value={waterOffset}
+                      onChange={(e) =>
+                        setWaterOffset(parseFloat(e.target.value))
+                      }
+                    />
+                  </label>
+                </div>
+              )}
+            </PanelSection>
+            <PanelSection
+              id="terrain"
+              icon="terrain"
+              title={t.terrain}
+              summary={terrainSummary}
+              open={openSections.has("terrain")}
+              onToggle={() => toggleSection("terrain")}
+            >
+              <label className={styles.slider}>
+                <span>{t.verticalExaggeration}</span>
+                <span className={styles.value}>{exaggeration.toFixed(1)}×</span>
+                <input
+                  type="range"
+                  min={1}
+                  max={8}
+                  step={0.5}
+                  value={exaggeration}
+                  onChange={(e) => setExaggeration(parseFloat(e.target.value))}
+                />
+              </label>
+              <div className={styles.checkRow}>
+                <label className={styles.check}>
+                  <input
+                    type="checkbox"
+                    checked={showContours}
+                    onChange={(e) => setShowContours(e.target.checked)}
+                  />
+                  {t.contourLines}
+                </label>
+                <button
+                  type="button"
+                  className={`${styles.gearButton} ${
+                    contourSettingsOpen ? styles.gearActive : ""
+                  }`}
+                  onClick={() => setContourSettingsOpen(!contourSettingsOpen)}
+                  disabled={!showContours}
+                  aria-label={t.contourSettings}
+                  title={t.contourSettings}
+                >
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                  </svg>
+                </button>
+              </div>
+              {showContours && (
+                <label className={styles.slider}>
+                  <span>{t.contourSpacing}</span>
+                  <span className={styles.value}>{contourSpacing} m</span>
+                  <input
+                    type="range"
+                    min={5}
+                    max={200}
+                    step={5}
+                    value={contourSpacing}
+                    onChange={(e) =>
+                      setContourSpacing(parseInt(e.target.value, 10))
+                    }
+                  />
+                </label>
+              )}
+              {showContours && contourSettingsOpen && (
+                <div className={styles.subPanel}>
+                  <label className={styles.slider}>
+                    <span>{t.color}</span>
+                    <input
+                      type="color"
+                      value={contourColor}
+                      onChange={(e) => setContourColor(e.target.value)}
+                    />
+                  </label>
+                  <label className={styles.slider}>
+                    <span>{t.lineWidth}</span>
+                    <span className={styles.value}>
+                      {contourWidth.toFixed(1)} px
                     </span>
                     <input
                       type="range"
                       min={1}
-                      max={8}
+                      max={6}
                       step={0.5}
-                      value={exaggeration}
+                      value={contourWidth}
                       onChange={(e) =>
-                        setExaggeration(parseFloat(e.target.value))
+                        setContourWidth(parseFloat(e.target.value))
                       }
                     />
                   </label>
-                  <div className={styles.checkRow}>
-                    <label className={styles.check}>
-                      <input
-                        type="checkbox"
-                        checked={showContours}
-                        onChange={(e) => setShowContours(e.target.checked)}
-                      />
-                      {t.contourLines}
-                    </label>
-                    <button
-                      type="button"
-                      className={`${styles.gearButton} ${
-                        contourSettingsOpen ? styles.gearActive : ""
-                      }`}
-                      onClick={() =>
-                        setContourSettingsOpen(!contourSettingsOpen)
+                  <label className={styles.slider}>
+                    <span>{t.opacity}</span>
+                    <span className={styles.value}>
+                      {contourOpacity.toFixed(2)}
+                    </span>
+                    <input
+                      type="range"
+                      min={0.2}
+                      max={1}
+                      step={0.05}
+                      value={contourOpacity}
+                      onChange={(e) =>
+                        setContourOpacity(parseFloat(e.target.value))
                       }
-                      disabled={!showContours}
-                      aria-label={t.contourSettings}
-                      title={t.contourSettings}
-                    >
-                      <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <circle cx="12" cy="12" r="3" />
-                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                      </svg>
-                    </button>
-                  </div>
-                  {showContours && (
-                    <label className={styles.slider}>
-                      <span>{t.contourSpacing}</span>
-                      <span className={styles.value}>{contourSpacing} m</span>
-                      <input
-                        type="range"
-                        min={5}
-                        max={200}
-                        step={5}
-                        value={contourSpacing}
-                        onChange={(e) =>
-                          setContourSpacing(parseInt(e.target.value, 10))
-                        }
-                      />
-                    </label>
-                  )}
-                  {showContours && contourSettingsOpen && (
-                    <div className={styles.subPanel}>
-                      <label className={styles.slider}>
-                        <span>{t.color}</span>
-                        <input
-                          type="color"
-                          value={contourColor}
-                          onChange={(e) => setContourColor(e.target.value)}
-                        />
-                      </label>
-                      <label className={styles.slider}>
-                        <span>{t.lineWidth}</span>
-                        <span className={styles.value}>
-                          {contourWidth.toFixed(1)} px
-                        </span>
-                        <input
-                          type="range"
-                          min={1}
-                          max={6}
-                          step={0.5}
-                          value={contourWidth}
-                          onChange={(e) =>
-                            setContourWidth(parseFloat(e.target.value))
-                          }
-                        />
-                      </label>
-                      <label className={styles.slider}>
-                        <span>{t.opacity}</span>
-                        <span className={styles.value}>
-                          {contourOpacity.toFixed(2)}
-                        </span>
-                        <input
-                          type="range"
-                          min={0.2}
-                          max={1}
-                          step={0.05}
-                          value={contourOpacity}
-                          onChange={(e) =>
-                            setContourOpacity(parseFloat(e.target.value))
-                          }
-                        />
-                      </label>
-                    </div>
-                  )}
-                </fieldset>
-
-                <fieldset className={styles.group}>
-                  <legend>{t.floodStatic}</legend>
-                  <label className={styles.check}>
-                    <input
-                      type="checkbox"
-                      checked={showFlood}
-                      onChange={(e) => setShowFlood(e.target.checked)}
                     />
-                    {t.showFloodPlane}
                   </label>
-                  {showFlood && (
-                    <>
-                      <label className={styles.slider}>
-                        <span>{t.waterLevel}</span>
-                        <span className={styles.value}>{floodLevel} m</span>
-                        <input
-                          type="range"
-                          min={Math.floor(terrain.heightmap.minElevation)}
-                          max={Math.ceil(terrain.heightmap.maxElevation)}
-                          step={1}
-                          value={floodLevel}
-                          onChange={(e) =>
-                            setFloodLevel(parseInt(e.target.value, 10))
-                          }
-                        />
-                      </label>
-                      {flood && (
-                        <div className={styles.stats}>
-                          {(flood.floodedFraction * 100).toFixed(1)}
-                          {t.inundatedSuffix}{" "}
-                          {(flood.floodedAreaM2 / 1_000_000).toFixed(2)} km²
-                        </div>
-                      )}
-                    </>
-                  )}
-                </fieldset>
-
-                <fieldset className={styles.group}>
-                  <legend>{t.tools}</legend>
-                  <label className={styles.check}>
-                    <input
-                      type="checkbox"
-                      checked={profileTool}
-                      onChange={(e) => {
-                        setProfileTool(e.target.checked);
-                        if (!e.target.checked) {
-                          setProfilePoints([]);
-                          setPreviewPoint(null);
-                          setHoveredProfileIndex(null);
-                        }
-                      }}
-                    />
-                    {t.measureTool}
-                  </label>
-                  {profileTool && (
-                    <div className={styles.muted}>
-                      {profilePoints.length === 0 && t.clickToSetStart}
-                      {profilePoints.length === 1 && t.clickToSetEnd}
-                      {profilePoints.length === 2 && t.clickToReset}
-                    </div>
-                  )}
-                  {profileTool && previewProfile && (
-                    <div className={styles.stats}>
-                      {t.distanceLabel}{" "}
-                      {(previewProfile.distanceM / 1000).toFixed(2)} km
-                    </div>
-                  )}
-                </fieldset>
-              </div>
-            </div>
+                </div>
+              )}
+            </PanelSection>
+            <PanelSection
+              id="tools"
+              icon="tools"
+              title={t.tools}
+              summary={toolsSummary}
+              open={openSections.has("tools")}
+              onToggle={() => toggleSection("tools")}
+            >
+              <label className={styles.check}>
+                <input
+                  type="checkbox"
+                  checked={profileTool}
+                  onChange={(e) => {
+                    setProfileTool(e.target.checked);
+                    if (!e.target.checked) {
+                      setProfilePoints([]);
+                      setPreviewPoint(null);
+                      setHoveredProfileIndex(null);
+                    }
+                  }}
+                />
+                {t.measureTool}
+              </label>
+              {profileTool && (
+                <div className={styles.muted}>
+                  {profilePoints.length === 0 && t.clickToSetStart}
+                  {profilePoints.length === 1 && t.clickToSetEnd}
+                  {profilePoints.length === 2 && t.clickToReset}
+                </div>
+              )}
+              {profileTool && previewProfile && (
+                <div className={styles.stats}>
+                  {t.distanceLabel}{" "}
+                  {(previewProfile.distanceM / 1000).toFixed(2)} km
+                </div>
+              )}
+            </PanelSection>
           </div>
 
           <div className={styles.panelFooter}>
             <fieldset className={styles.group}>
               <legend>{t.export}</legend>
-              <button
-                type="button"
-                className={styles.exportButton}
-                disabled={exporting}
-                onClick={() => {
-                  setExporting(true);
-                  exporterRef.current?.export(
-                    () => setExporting(false),
-                    () => setExporting(false),
-                  );
-                }}
-              >
-                {exporting ? t.exporting : t.exportGlb}
-              </button>
+              <div className={styles.exportRow}>
+                <button
+                  type="button"
+                  className={styles.exportButton}
+                  disabled={exporting}
+                  onClick={() => {
+                    setExporting(true);
+                    exporterRef.current?.export(
+                      () => setExporting(false),
+                      () => setExporting(false),
+                    );
+                  }}
+                >
+                  {exporting ? t.exporting : t.exportGlb}
+                </button>
+                <button
+                  type="button"
+                  className={`${styles.exportButton} ${styles.shareButton}`}
+                  onClick={handleShare}
+                  aria-label={t.share}
+                >
+                  <svg
+                    width="18"
+                    height="18"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="18" cy="5" r="3" />
+                    <circle cx="6" cy="12" r="3" />
+                    <circle cx="18" cy="19" r="3" />
+                    <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
+                    <line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
+                  </svg>
+                  <span
+                    className={`${styles.shareHint}${
+                      shareStatus !== "idle"
+                        ? ` ${styles.shareHintVisible}`
+                        : ""
+                    }`}
+                    role="status"
+                  >
+                    {shareStatus === "copied"
+                      ? t.linkCopied
+                      : shareStatus === "failed"
+                        ? t.linkCopyFailed
+                        : t.share}
+                  </span>
+                </button>
+              </div>
             </fieldset>
           </div>
         </div>
@@ -1373,7 +1659,11 @@ export default function Viewer3D({ bbox, onBack }) {
         />
       )}
 
-      <div className={styles.attribution}>
+      <div
+        className={`${styles.attribution}${
+          panelHidden ? ` ${styles.attributionWide}` : ""
+        }`}
+      >
         {elevationSource.attribution} · {textureSource.attribution}
         {osmInUse && ` · ${OSM_ATTRIBUTION}`}
       </div>
