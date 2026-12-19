@@ -36,6 +36,34 @@ function shortName(url) {
 }
 
 /**
+ * Mirrors sometimes answer HTTP 200 with a body that is not usable data:
+ * - an XML/HTML "OSM3S Response" error page when their database is down
+ *   (e.g. "runtime error: open64: 2 No such file or directory
+ *   /opt/osm/db//osm3s_osm_base"),
+ * - JSON whose `remark` reports a runtime error (timeout, out of memory),
+ * - JSON with a bogus `timestamp_osm_base` (broken database, see above).
+ * Returns a short reason string when the body must be rejected, else null.
+ */
+export function validateOverpassBody(text) {
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    const m = /<strong[^>]*>Error<\/strong>:\s*([^<]{0,200})/i.exec(text);
+    return m ? `non-JSON error: ${m[1].trim()}` : "non-JSON body";
+  }
+  if (!json || !Array.isArray(json.elements)) return "missing elements array";
+  if (typeof json.remark === "string" && /error/i.test(json.remark)) {
+    return `remark: ${json.remark.slice(0, 200)}`;
+  }
+  const base = json.osm3s?.timestamp_osm_base;
+  if (base !== undefined && !/^\d{4}-\d{2}-\d{2}T/.test(String(base))) {
+    return `invalid timestamp_osm_base: ${base}`;
+  }
+  return null;
+}
+
+/**
  * Fetch a single mirror. Resolves with the response text on 2xx, rejects
  * with a tagged error otherwise. The shared `winnerSignal` lets us abort
  * losers as soon as another mirror has won.
@@ -74,6 +102,17 @@ async function tryMirror(url, body, winnerSignal, reqId) {
       throw err;
     }
     const data = await resp.text();
+    const problem = validateOverpassBody(data);
+    if (problem) {
+      console.log(
+        `[overpass ${reqId}] ${host} → 200 but bad body in ${elapsed}ms: ${problem}`,
+      );
+      const err = new Error(`${host} → bad body: ${problem}`);
+      err.host = host;
+      err.status = resp.status;
+      err.elapsed = elapsed;
+      throw err;
+    }
     console.log(
       `[overpass ${reqId}] ${host} → 200 in ${elapsed}ms (${data.length} bytes) ✓`,
     );
